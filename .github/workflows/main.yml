@@ -1,0 +1,222 @@
+name: Build SM8635 Kernel & Modules (Clang 23 + ThinLTO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Kernel repository branch"
+        required: true
+        default: "lineage-24.0"
+      modules_branch:
+        description: "Modules repository branch"
+        required: true
+        default: "lineage-24.0"
+      clang_rev:
+        description: "AOSP Clang revision (clang-r614150 = Clang 23.0.1)"
+        required: true
+        default: "clang-r614150"
+      build_oot_modules:
+        description: "Also compile out-of-tree modules repo"
+        type: boolean
+        default: true
+
+env:
+  KERNEL_REPO: "https://github.com/Harshit-222/2android_kernel_xiaomi_sm8635.git"
+  MODULES_REPO: "https://github.com/LineageOS/android_kernel_xiaomi_sm8635-modules.git"
+  ARCH: arm64
+  SUBARCH: arm64
+  TARGET_BOARD_PLATFORM: pineapple
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free disk space & create 12 GB swap
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          sudo sysctl -w vm.swappiness=10
+          free -h
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libssl-dev lz4 pahole python3 rsync tar zstd
+
+      - name: Cache AOSP Clang 23 (${{ inputs.clang_rev }})
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clang
+          key: aosp-clang-${{ inputs.clang_rev }}
+
+      - name: Download AOSP Clang 23
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/clang"
+          ARCHIVE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-prebuilts/${{ inputs.clang_rev }}.tar.gz"
+
+          if curl -fL "$ARCHIVE_URL" -o "${{ runner.temp }}/clang.tar.gz"; then
+            tar -xzf "${{ runner.temp }}/clang.tar.gz" -C "${{ runner.temp }}/clang"
+            rm -f "${{ runner.temp }}/clang.tar.gz"
+          else
+            echo "Archive download failed; falling back to sparse git checkout..."
+            git clone --depth=1 --filter=blob:none --sparse \
+              -b mirror-goog-main-prebuilts \
+              https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+              "${{ runner.temp }}/clang_repo"
+            git -C "${{ runner.temp }}/clang_repo" sparse-checkout set "${{ inputs.clang_rev }}"
+            mv "${{ runner.temp }}/clang_repo/${{ inputs.clang_rev }}"/* "${{ runner.temp }}/clang/"
+            rm -rf "${{ runner.temp }}/clang_repo"
+          fi
+
+      - name: Verify Clang & export PATH
+        run: |
+          echo "${{ runner.temp }}/clang/bin" >> "$GITHUB_PATH"
+          "${{ runner.temp }}/clang/bin/clang" --version
+
+      - name: Clone kernel & modules repositories
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${GH_PAT}" ]]; then
+            KERNEL_URL="${KERNEL_REPO/https:\/\//https:\/\/x-access-token:${GH_PAT}@}"
+          else
+            KERNEL_URL="${KERNEL_REPO}"
+          fi
+
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${KERNEL_URL}" kernel
+          if [[ "${{ inputs.build_oot_modules }}" == "true" ]]; then
+            git clone --depth=1 -b "${{ inputs.modules_branch }}" "${MODULES_REPO}" modules
+          fi
+
+      - name: Configure kernel (with ThinLTO enforced)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            gki_defconfig \
+            vendor/peridot_GKI.config \
+            extras/droidspaces.config \
+            extras/my_extras.config
+
+          ./scripts/config --file out/.config \
+            -d WERROR \
+            -d LTO_NONE \
+            -d LTO_CLANG_FULL \
+            -e LTO_CLANG_THIN
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          grep -E 'CONFIG_(LTO_CLANG_THIN|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NTSYNC|CGROUP_PIDS|CFS_BANDWIDTH)=' out/.config
+
+      - name: Compile kernel Image & in-tree modules
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          make -j"$(nproc --all)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image modules
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            INSTALL_MOD_PATH="$PWD/out/modules_install" \
+            INSTALL_MOD_STRIP=1 \
+            modules_install
+
+      - name: Compile out-of-tree modules (sm8635)
+        if: ${{ inputs.build_oot_modules }}
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="$PWD/kernel"
+          OUT_DIR="$KERNEL_DIR/out"
+          MOD_ROOT="$PWD/modules"
+          STAGING_DIR="$PWD/out_oot_modules"
+          mkdir -p "$STAGING_DIR"
+
+          # Dependency-ordered list; edit if your tree adds/renames subdirs
+          OOT_DIRS=(
+            "qcom/opensource/mmrm-driver"
+            "qcom/opensource/securemsm-kernel"
+            "qcom/opensource/synx-kernel"
+            "qcom/opensource/eva-kernel"
+            "qcom/opensource/dsp-kernel"
+            "qcom/opensource/cvp-kernel"
+            "qcom/opensource/video-driver"
+            "qcom/opensource/display-drivers"
+            "qcom/opensource/camera-kernel"
+            "qcom/opensource/audio-kernel"
+            "qcom/opensource/dataipa/drivers/platform/msm"
+            "qcom/opensource/datarmnet/core"
+            "qcom/opensource/datarmnet-ext/aps"
+            "qcom/opensource/datarmnet-ext/offload"
+            "qcom/opensource/datarmnet-ext/perf"
+            "qcom/opensource/datarmnet-ext/perf_tether"
+            "qcom/opensource/datarmnet-ext/sch"
+            "qcom/opensource/datarmnet-ext/shs"
+            "qcom/opensource/datarmnet-ext/wlan"
+            "qcom/opensource/bt-kernel"
+            "qcom/opensource/touch-drivers"
+            "qcom/opensource/wlan/qcacld-3.0"
+            "nxp/opensource/driver"
+          )
+
+          EXTRA_SYMS=""
+          for rel in "${OOT_DIRS[@]}"; do
+            dir="${MOD_ROOT}/${rel}"
+            if [[ ! -d "$dir" ]] || [[ ! -f "$dir/Kbuild" && ! -f "$dir/Makefile" ]]; then
+              echo "::notice::Skipping ${rel} (no Kbuild/Makefile found)"
+              continue
+            fi
+
+            echo "::group::Building OOT module: ${rel}"
+            make -C "$KERNEL_DIR" O="$OUT_DIR" \
+              M="$dir" \
+              KERNEL_SRC="$KERNEL_DIR" \
+              ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+              KBUILD_EXTRA_SYMBOLS="${EXTRA_SYMS}" \
+              -j"$(nproc --all)" modules || {
+                echo "::warning::Failed to build ${rel} (check Kbuild flags/dependencies)"
+                echo "::endgroup::"
+                continue
+              }
+
+            if [[ -f "$dir/Module.symvers" ]]; then
+              EXTRA_SYMS="${EXTRA_SYMS} ${dir}/Module.symvers"
+            fi
+            find "$dir" -name '*.ko' -exec cp -v {} "$STAGING_DIR/" \;
+            echo "::endgroup::"
+          done
+
+      - name: Package build artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/in-tree-modules artifacts/oot-modules
+          cp kernel/out/arch/arm64/boot/Image artifacts/
+          cp kernel/out/.config artifacts/defconfig.used
+          find kernel/out/modules_install -name '*.ko' -exec cp {} artifacts/in-tree-modules/ \; || true
+          if [[ -d out_oot_modules ]]; then
+            cp out_oot_modules/*.ko artifacts/oot-modules/ 2>/dev/null || true
+          fi
+          ls -lh artifacts/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8635-kernel-clang23-thinlto
+          path: artifacts/
+          retention-days: 7
