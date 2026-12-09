@@ -120,6 +120,8 @@ jobs:
             extras/my_extras.config
 
           ./scripts/config --file out/.config \
+            -d CONFIG_CFS_BANDWIDTH \
+            -d CONFIG_CGROUP_PIDS \
             -d WERROR \
             -d LTO_NONE \
             -d LTO_CLANG_FULL \
