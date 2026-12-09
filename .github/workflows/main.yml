@@ -1,4 +1,4 @@
-name: Build SM8635 Kernel & Modules (Clang 23 + ThinLTO)
+name: Build SM8635 Kernel & Modules (Clang 21 + ThinLTO)
 
 on:
   workflow_dispatch:
@@ -12,9 +12,9 @@ on:
         required: true
         default: "lineage-24.0"
       clang_rev:
-        description: "AOSP Clang revision (clang-r614150 = Clang 23.0.1)"
+        description: "AOSP Clang revision (clang-r574158 = Clang 21.0.0)"
         required: true
-        default: "clang-r614150"
+        default: "clang-r574158"
       build_oot_modules:
         description: "Also compile out-of-tree modules repo"
         type: boolean
@@ -59,31 +59,42 @@ jobs:
             bc bison build-essential cpio curl flex git kmod \
             libelf-dev libssl-dev lz4 pahole python3 rsync tar zstd
 
-      - name: Cache AOSP Clang 23 (${{ inputs.clang_rev }})
+      - name: Cache AOSP Clang 21 (${{ inputs.clang_rev }})
         id: cache-clang
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/clang
           key: aosp-clang-${{ inputs.clang_rev }}
 
-      - name: Download AOSP Clang 23
+      - name: Download AOSP Clang 21
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/clang"
-          ARCHIVE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-prebuilts/${{ inputs.clang_rev }}.tar.gz"
+          BASE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive"
+          REV="${{ inputs.clang_rev }}"
+          DOWNLOADED=false
 
-          if curl -fL "$ARCHIVE_URL" -o "${{ runner.temp }}/clang.tar.gz"; then
-            tar -xzf "${{ runner.temp }}/clang.tar.gz" -C "${{ runner.temp }}/clang"
-            rm -f "${{ runner.temp }}/clang.tar.gz"
-          else
+          for ref in \
+            "refs/heads/main-kernel" \
+            "refs/heads/mirror-goog-main-prebuilts" \
+            "f6b1d28edf435e1bf40c9a869adf1727522d1434"; do
+            if curl -fL "${BASE_URL}/${ref}/${REV}.tar.gz" -o "${{ runner.temp }}/clang.tar.gz"; then
+              tar -xzf "${{ runner.temp }}/clang.tar.gz" -C "${{ runner.temp }}/clang"
+              rm -f "${{ runner.temp }}/clang.tar.gz"
+              DOWNLOADED=true
+              break
+            fi
+          done
+
+          if [[ "$DOWNLOADED" != "true" ]]; then
             echo "Archive download failed; falling back to sparse git checkout..."
             git clone --depth=1 --filter=blob:none --sparse \
-              -b mirror-goog-main-prebuilts \
+              -b main-kernel \
               https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
               "${{ runner.temp }}/clang_repo"
-            git -C "${{ runner.temp }}/clang_repo" sparse-checkout set "${{ inputs.clang_rev }}"
-            mv "${{ runner.temp }}/clang_repo/${{ inputs.clang_rev }}"/* "${{ runner.temp }}/clang/"
+            git -C "${{ runner.temp }}/clang_repo" sparse-checkout set "${REV}"
+            mv "${{ runner.temp }}/clang_repo/${REV}"/* "${{ runner.temp }}/clang/"
             rm -rf "${{ runner.temp }}/clang_repo"
           fi
 
@@ -220,6 +231,6 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: sm8635-kernel-clang23-thinlto
+          name: sm8635-kernel-clang21-thinlto
           path: artifacts/
           retention-days: 7
