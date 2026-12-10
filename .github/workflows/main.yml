@@ -128,9 +128,11 @@ jobs:
             vendor/pineapple_GKI.config \
             vendor/peridot_GKI.config \
             extras/droidspaces.config \
-            extras/my_extras.config
+            extras/extras.config
 
           ./scripts/config --file out/.config \
+            -e NET_SCH_FQ \
+            -e NET_SCH_FQ_CODEL \
             -d CFS_BANDWIDTH \
             -d CGROUP_PIDS \
             -d WERROR \
