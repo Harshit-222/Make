@@ -127,8 +127,8 @@ jobs:
             gki_defconfig \
             vendor/pineapple_GKI.config \
             vendor/peridot_GKI.config \
-            extras/droidspaces.config \
-            extras/extras.config
+            my/droidspaces.config \
+            my/extras.config
 
           ./scripts/config --file out/.config \
             -e NET_SCH_FQ \
