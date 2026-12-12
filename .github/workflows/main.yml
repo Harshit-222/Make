@@ -119,6 +119,11 @@ jobs:
             git clone --depth=1 -b "${{ inputs.modules_branch }}" "${MODULES_REPO}" modules
           fi
 
+      - name: Integrate NoMount
+        working-directory: kernel 
+        run: |
+          curl -sSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -
+
       - name: Configure kernel (with ThinLTO enforced)
         working-directory: kernel
         run: |
@@ -132,6 +137,7 @@ jobs:
             my/extras.config
 
           ./scripts/config --file out/.config \
+            -e NOMOUNT \
             -d CFS_BANDWIDTH \
             -d CGROUP_PIDS \
             -d WERROR \
