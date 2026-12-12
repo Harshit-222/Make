@@ -1,4 +1,4 @@
-name: Build SM8635 Kernel & Modules (Clang 21 + ThinLTO)
+name: Build SM8635 Kernel & Modules
 
 on:
   workflow_dispatch:
@@ -11,14 +11,42 @@ on:
         description: "Modules repository branch"
         required: true
         default: "lineage-24.0"
-      clang_rev:
-        description: "AOSP Clang revision (clang-r574158 = Clang 21.0.0)"
+      kernel_name:
+        description: "Custom kernel name"
+        type: string
+        required: false
+        default: "Pacman"
+      kernel_rev:
+        description: "Kernel revision (e.g. r1, v2.0)"
+        type: string
+        required: false
+        default: "r1+"
+      clang_version:
+        description: "AOSP Clang version"
+        type: choice
         required: true
-        default: "clang-r574158"
+        default: "23"
+        options:
+          - "18"
+          - "19"
+          - "20"
+          - "21"
+          - "22"
+          - "23"
+          - "latest"
+      lto:
+        description: "LTO mode"
+        type: choice
+        required: true
+        default: "thin"
+        options:
+          - "thin"
+          - "full"
+          - "none"
       build_oot_modules:
         description: "Also compile out-of-tree modules repo"
         type: boolean
-        default: true
+        default: false
 
 env:
   KERNEL_REPO: "https://github.com/Harshit-222/2android_kernel_xiaomi_sm8635.git"
@@ -59,24 +87,53 @@ jobs:
             bc bison build-essential cpio curl flex git kmod \
             libelf-dev libssl-dev lz4 pahole python3 rsync tar zstd
 
-      - name: Cache AOSP Clang 21 (${{ inputs.clang_rev }})
+      - name: Resolve AOSP Clang revision
+        id: resolve-clang
+        run: |
+          set -euo pipefail
+          case "${{ inputs.clang_version }}" in
+            18) REV="clang-r522817" ;;
+            19) REV="clang-r536225" ;;
+            20) REV="clang-r547379" ;;
+            21) REV="clang-r574158" ;;
+            22) REV="clang-r596125" ;;
+            23) REV="clang-r614150" ;;
+            latest)
+              REV=$(curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/main-kernel" \
+                | grep -oE 'clang-r[0-9]+[a-z0-9]*' \
+                | sort -uV \
+                | tail -n 1)
+              if [[ -z "$REV" ]]; then
+                REV="clang-r639965"
+              fi
+              ;;
+            *)
+              echo "Unsupported Clang version: ${{ inputs.clang_version }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Selected Clang ${{ inputs.clang_version }} -> ${REV}"
+          echo "rev=${REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache AOSP Clang (${{ steps.resolve-clang.outputs.rev }})
         id: cache-clang
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/clang
-          key: aosp-clang-${{ inputs.clang_rev }}
+          key: aosp-clang-${{ steps.resolve-clang.outputs.rev }}
 
-      - name: Download AOSP Clang 21
+      - name: Download AOSP Clang (${{ steps.resolve-clang.outputs.rev }})
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/clang"
           BASE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive"
-          REV="${{ inputs.clang_rev }}"
+          REV="${{ steps.resolve-clang.outputs.rev }}"
           DOWNLOADED=false
 
           for ref in \
             "refs/heads/main-kernel" \
+            "refs/heads/main" \
             "refs/heads/mirror-goog-main-prebuilts" \
             "f6b1d28edf435e1bf40c9a869adf1727522d1434"; do
             if curl -fL "${BASE_URL}/${ref}/${REV}.tar.gz" -o "${{ runner.temp }}/clang.tar.gz"; then
@@ -120,11 +177,11 @@ jobs:
           fi
 
       - name: Integrate NoMount
-        working-directory: kernel 
+        working-directory: kernel
         run: |
           curl -sSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -
 
-      - name: Configure kernel (with ThinLTO enforced)
+      - name: Configure kernel (LTO=${{ inputs.lto }})
         working-directory: kernel
         run: |
           set -euo pipefail
@@ -140,14 +197,46 @@ jobs:
             -e NOMOUNT \
             -d CFS_BANDWIDTH \
             -d CGROUP_PIDS \
-            -d WERROR \
-            -d LTO_NONE \
-            -d LTO_CLANG_FULL \
-            -e LTO_CLANG_THIN
+            -d WERROR
+
+          case "${{ inputs.lto }}" in
+            thin)
+              ./scripts/config --file out/.config \
+                -d LTO_NONE \
+                -d LTO_CLANG_FULL \
+                -e LTO_CLANG_THIN
+              ;;
+            full)
+              ./scripts/config --file out/.config \
+                -d LTO_NONE \
+                -d LTO_CLANG_THIN \
+                -e LTO_CLANG_FULL
+              ;;
+            none)
+              ./scripts/config --file out/.config \
+                -d LTO_CLANG_THIN \
+                -d LTO_CLANG_FULL \
+                -e LTO_NONE
+              ;;
+          esac
+
+          LOCALVER=""
+          if [[ -n "${{ inputs.kernel_name }}" ]]; then
+            LOCALVER="${LOCALVER}-${{ inputs.kernel_name }}"
+          fi
+          if [[ -n "${{ inputs.kernel_rev }}" ]]; then
+            LOCALVER="${LOCALVER}-${{ inputs.kernel_rev }}"
+          fi
+
+          if [[ -n "$LOCALVER" ]]; then
+            ./scripts/config --file out/.config \
+              --set-str LOCALVERSION "$LOCALVER" \
+              -d LOCALVERSION_AUTO
+          fi
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          grep -E 'CONFIG_(LTO_CLANG_THIN|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NTSYNC|CGROUP_PIDS|CFS_BANDWIDTH)=' out/.config
+          grep -E 'CONFIG_(LOCALVERSION|LTO_NONE|LTO_CLANG_THIN|LTO_CLANG_FULL|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NTSYNC|CGROUP_PIDS|CFS_BANDWIDTH)=' out/.config || true
 
       - name: Compile kernel Image & in-tree modules
         working-directory: kernel
@@ -223,21 +312,27 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Package build artifacts
+      - name: Package modules & config artifacts
         run: |
           set -euo pipefail
           mkdir -p artifacts/in-tree-modules artifacts/oot-modules
-          cp kernel/out/arch/arm64/boot/Image artifacts/
           cp kernel/out/.config artifacts/defconfig.used
           find kernel/out/modules_install -name '*.ko' -exec cp {} artifacts/in-tree-modules/ \; || true
           if [[ -d out_oot_modules ]]; then
             cp out_oot_modules/*.ko artifacts/oot-modules/ 2>/dev/null || true
           fi
-          ls -lh artifacts/
+          ls -lh kernel/out/arch/arm64/boot/Image artifacts/
 
-      - name: Upload artifacts
+      - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
         with:
-          name: sm8635-kernel-clang21-thinlto
+          name: ${{ inputs.kernel_name || 'sm8635' }}${{ inputs.kernel_rev && format('-{0}', inputs.kernel_rev) || '' }}-image-clang${{ inputs.clang_version }}-${{ steps.resolve-clang.outputs.rev }}-lto-${{ inputs.lto }}
+          path: kernel/out/arch/arm64/boot/Image
+          retention-days: 7
+
+      - name: Upload Modules & Config
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.kernel_name || 'sm8635' }}${{ inputs.kernel_rev && format('-{0}', inputs.kernel_rev) || '' }}-modules-config-clang${{ inputs.clang_version }}-${{ steps.resolve-clang.outputs.rev }}-lto-${{ inputs.lto }}
           path: artifacts/
           retention-days: 7
